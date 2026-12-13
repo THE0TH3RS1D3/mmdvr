@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MMD VR Walker</title>
+<style>
+  .castrow { border:1px solid var(--line); border-radius:8px; padding:6px; margin:6px 0; background:#10141a; }
+  .castrow .r1, .castrow .r2 { display:flex; gap:6px; margin:3px 0; align-items:center; }
+  .castrow select { flex:1; min-width:0; max-width:none; }
+  .castrow .rm { padding:2px 8px; }
+  .wl { margin:0; white-space:nowrap; font-size:12px; color:var(--mute); }
+  #camList { display:flex; flex-direction:column; gap:4px; }
+  .camitem { text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  :root { --bg:#0e1116; --panel:#171b22; --line:#2a313c; --text:#e6e9ee; --mute:#8b95a5; --accent:#7cc4ff; --ok:#6fd3a0; --warn:#ffb86b; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.45 system-ui, "Segoe UI", sans-serif; overflow:hidden; }
+  canvas#view { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  #panel { position:fixed; top:12px; left:12px; bottom:12px; width:340px; max-width:calc(100vw - 24px); overflow:auto;
+           background:rgba(23,27,34,.94); border:1px solid var(--line); border-radius:12px; padding:14px 14px 18px; }
+  #panel.hidden { display:none; }
+  h1 { font-size:16px; margin:0 0 2px; } .sub { color:var(--mute); margin:0 0 12px; font-size:12px; }
+  h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--mute); margin:16px 0 6px; }
+  label { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:6px 0; }
+  select, input[type=number] { background:#10141a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 6px; max-width:190px; }
+  input[type=range] { width:150px; }
+  button { background:#232a35; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 12px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); } button.primary { background:#1d4e7a; border-color:#2f7fb8; }
+  button:disabled { opacity:.45; cursor:default; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  #drop { border:1.5px dashed var(--line); border-radius:10px; padding:14px; text-align:center; color:var(--mute); }
+  #drop.over { border-color:var(--accent); color:var(--text); }
+  #log { font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--mute); white-space:pre-wrap; margin-top:10px; max-height:120px; overflow:auto; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); }
+  details { margin-top:12px; } summary { cursor:pointer; color:var(--mute); }
+  table { width:100%; border-collapse:collapse; font-size:12px; } td { padding:3px 0; border-bottom:1px solid var(--line); } td:first-child { color:var(--accent); width:48%; }
+  #toggle { position:fixed; top:12px; right:12px; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<button id="toggle">Menu</button>
+<div id="panel">
+  <h1>MMD VR Walker</h1>
+  <p class="sub">First-person MMD in VR — walk, crouch and look through a model's eyes. Quest 3 / any WebXR headset.</p>
+
+  <h2>1 · Files &amp; cast</h2>
+  <div id="drop">Drop PMX / PMD / VMD / VPD / audio, a folder or a .zip here</div>
+  <div class="row" style="margin-top:8px">
+    <button id="pickFiles">Choose files…</button>
+    <button id="pickFolder">Choose folder…</button>
+  </div>
+  <input id="fFiles" type="file" multiple hidden>
+  <input id="fFolder" type="file" webkitdirectory multiple hidden>
+  <h2 style="margin-top:12px">Cast</h2>
+  <div id="cast"></div>
+  <div class="row" style="margin-top:6px"><button id="addRow" disabled>+ Add character / stage</button></div>
+  <label>Audio <select id="selAudio"></select></label>
+  <div class="sub" style="margin:6px 0 0">Role: <b>Player</b> = the character you become in Avatar mode. <b>NPC</b> = autonomous (dances if given a VMD, wanders if ticked, otherwise stands). <b>Stage / prop</b> = static, walkable, movable in the editor.</div>
+
+  <h2>2 · Mode</h2>
+  <label>View
+    <select id="mode">
+      <option value="walk">Immersive viewer – walk the stage</option>
+      <option value="fly">Spectator – fly &amp; noclip</option>
+      <option value="avatar">Avatar – be the Player character</option>
+      <option value="dance">Character eye POV</option>
+      <option value="edit">Editor – grab, resize, pose</option>
+    </select>
+  </label>
+  <label>Rigid-body physics <input id="physics" type="checkbox" checked></label>
+  <label>Loop motion <input id="loop" type="checkbox" checked></label>
+  <label>Hide own head (avatar / POV) <input id="hideHead" type="checkbox" checked></label>
+  <div class="row" style="margin-top:10px"><button id="load" class="primary" disabled>Load / reload cast</button></div>
+  <h2>Camera paths</h2>
+  <div class="sub" style="margin:0 0 6px">Click a VMD to fly the camera along its camera track (plays the dance in sync). Any face button leaves it; head turns are limited to small looks.</div>
+  <div id="camList"></div>
+
+  <h2>3 · Comfort &amp; scale</h2>
+  <label>Turning <select id="turn"><option value="snap">Snap 30°</option><option value="smooth">Smooth</option></select></label>
+  <label>Fly speed (m/s) <input id="flySpeed" type="number" min="0.5" max="40" step="0.5" value="5"></label>
+  <label>Walk speed (m/s) <input id="speed" type="number" min="0.5" max="6" step="0.1" value="1.6"></label>
+  <label>Vignette <input id="vignette" type="range" min="0" max="1" step="0.05" value="0.5"></label>
+  <label>Viewer / fly scale <select id="scaleMode"><option value="real">Real size (1 unit = 8 cm)</option><option value="fit">Match model eye height</option></select></label>
+  <label>Size tweak <input id="scaleMul" type="range" min="0.5" max="2" step="0.05" value="1"></label>
+  <label>My eye height (cm, 0 = auto) <input id="eyeCm" type="number" min="0" max="220" step="1" value="0"></label>
+  <label>POV smoothing (ms) <input id="smooth" type="number" min="0" max="500" step="10" value="90"></label>
+  <label>POV follows body yaw <input id="yawFollow" type="checkbox"></label>
+  <label>Render scale <select id="fbScale"><option value="0.8">0.8 (fast)</option><option value="1" selected>1.0</option><option value="1.25">1.25</option><option value="1.5">1.5 (PC link)</option></select></label>
+
+  <h2>4 · Go</h2>
+  <div class="row"><button id="enterVR" class="primary" disabled>Enter VR</button><span id="xrState" class="sub" style="align-self:center;margin:0"></span></div>
+
+  <details><summary>Controls</summary>
+    <table>
+      <tr><td>Left stick</td><td>Move (walk / fly)</td></tr>
+      <tr><td>Left stick click</td><td>Sprint on / off</td></tr>
+      <tr><td>Right stick ←/→</td><td>Turn (snap or smooth)</td></tr>
+      <tr><td>Right stick ↑/↓</td><td>Fly up / down · back = crouch</td></tr>
+      <tr><td>Right stick click</td><td>Crouch toggle</td></tr>
+      <tr><td>Physically crouching</td><td>Avatar squats with you</td></tr>
+      <tr><td>A</td><td>Jump</td></tr>
+      <tr><td>B</td><td>Next mode</td></tr>
+      <tr><td>X / Y</td><td>Play-pause / restart dance</td></tr>
+      <tr><td>L grip + L stick click</td><td><b>In-VR menu</b> (point with a controller, trigger = click)</td></tr>
+      <tr><td>L grip held</td><td>Fly ×4 faster</td></tr>
+      <tr><td>L grip + X</td><td>Switch Player character</td></tr>
+      <tr><td>L grip + A</td><td>Camera path on / off</td></tr>
+      <tr><td>L grip + Y</td><td>Recalibrate standing height</td></tr>
+      <tr><td>L grip + B</td><td>Back to start</td></tr>
+      <tr><td colspan="2" style="color:var(--accent)">Editor</td></tr>
+      <tr><td>Grip</td><td>Grab character / stage / prop (both hands = resize)</td></tr>
+      <tr><td>Trigger</td><td>Grab a blue point on an arm or leg and move it</td></tr>
+      <tr><td colspan="2" style="color:var(--mute)">Desktop preview: WASD, Q/E turn, drag to look, ↑/↓ fly, C crouch, Space jump, M mode, P play, R restart, F sprint, N next player, G camera path, U menu preview.</td></tr>
+    </table>
+  </details>
+  <div id="log"></div>
+</div>
+
+<script src="lib/jszip.min.js"></script>
+<script src="lib/addons/libs/ammo.wasm.js"></script>
+<script type="importmap">
+{ "imports": { "three": "./lib/three.module.js", "three/addons/": "./lib/addons/" } }
+</script>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
