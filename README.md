@@ -4,6 +4,9 @@ First-person MMD in VR (WebXR → OpenXR on Quest 3). Walk with the joystick, cr
 
 Built from what MMD Studio does at its core: open PMX/PMD, VMD, VPD, zips and folders (Shift-JIS names handled), skeleton + IK + grants, morphs, rigid-body physics, audio synced to the motion.
 
+
+## Using the web version on Github pages doesnt require setup: https://the0th3rs1d3.github.io/mmdvr/
+
 ## Run it
 1. `python serve.py`  (needs only Python 3)
 2. Pick one:
