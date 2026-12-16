@@ -1,0 +1,25 @@
+{
+  "name": "My library",
+  "items": [
+    {
+      "name": "Model A",
+      "type": "model",
+      "url": "models/model-a.zip"
+    },
+    {
+      "name": "Stage",
+      "type": "stage",
+      "url": "stages/stage.zip"
+    },
+    {
+      "name": "Dance B",
+      "type": "motion",
+      "url": "motions/dance-b.vmd"
+    },
+    {
+      "name": "Song",
+      "type": "audio",
+      "url": "audio/song.mp3"
+    }
+  ]
+}

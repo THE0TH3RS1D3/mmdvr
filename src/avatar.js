@@ -10,6 +10,7 @@ const NAMES = {
   center: ['センター', 'center', 'hips'],
   head: ['頭', 'head'],
   neck: ['首', 'neck'],
+  torso: ['上半身', 'spine', 'upper body'],
   eyes: ['両目', 'eyes'],
   eyeL: ['左目', 'eye_L'],
   eyeR: ['右目', 'eye_R'],
@@ -231,6 +232,25 @@ function rotateBoneWorld(bone, qWorld) {
   bone.getWorldQuaternion(_wq);
   bone.parent.getWorldQuaternion(_pq).invert();
   bone.quaternion.copy(_pq.multiply(qWorld).multiply(_wq));
+}
+
+/** Set a bone's world orientation (the bone keeps its position). */
+export function orientBone(bone, targetWorld, root) {
+  bone.getWorldQuaternion(_q);
+  _dq.copy(targetWorld).multiply(_q.invert());
+  rotateBoneWorld(bone, _dq);
+  root.updateMatrixWorld(true);
+}
+
+/** Like aimBone, but the "tip" is a world point P that moves with the bone (e.g. the eyes). */
+export function aimBonePoint(A, P, T, root) {
+  const pa = A.getWorldPosition(_a);
+  const from = _u.copy(P).sub(pa).normalize();
+  const to = _p.copy(T).sub(pa).normalize();
+  if (!isFinite(to.x) || from.lengthSq() < 1e-8) return;
+  _dq.setFromUnitVectors(from, to);
+  rotateBoneWorld(A, _dq);
+  root.updateMatrixWorld(true);
 }
 
 /** Rotate bone A so that the direction A->B points at target T (single-bone aim). */

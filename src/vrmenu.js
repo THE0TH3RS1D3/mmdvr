@@ -86,7 +86,7 @@ export class VrMenu {
     const tw = (W - PAD * 2 - 140) / Math.max(1, tabs.length);
     tabs.forEach((t, i) => {
       const r = { x: PAD + i * tw, y: PAD, w: tw - 8, h: 68 };
-      this._cell(r, t.name, i === this.tab, false, () => { this.tab = i; this.refresh(); });
+      this._cell(r, t.name, i === this.tab, false, () => { this.tab = i; this.refresh(); }, undefined, 27);
     });
     this._cell({ x: W - PAD - 124, y: PAD, w: 124, h: 68 }, 'Close', false, false, () => this.close(), '#5a2a2a');
     const rows = (tabs[this.tab] && tabs[this.tab].rows) || [];
@@ -105,7 +105,7 @@ export class VrMenu {
     this.dirty = false;
   }
 
-  _cell(r, label, active, disabled, onClick, tint) {
+  _cell(r, label, active, disabled, onClick, tint, fontPx = 32) {
     const c = this.ctx2d;
     r.key = this.hits.length;
     this.hits.push({ ...r, label, onClick: disabled ? null : onClick });
@@ -114,7 +114,7 @@ export class VrMenu {
     c.beginPath(); c.roundRect(r.x, r.y, r.w, r.h, 18); c.fill();
     if (active) { c.strokeStyle = '#7cc4ff'; c.lineWidth = 3; c.stroke(); }
     c.fillStyle = disabled ? '#9aa4b2' : '#ffffff';
-    c.font = '600 32px system-ui, sans-serif';
+    c.font = `600 ${fontPx}px system-ui, sans-serif`;
     c.textAlign = 'center'; c.textBaseline = 'middle';
     c.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + 2, r.w - 20);
   }

@@ -8,7 +8,7 @@
   .castrow { border:1px solid var(--line); border-radius:8px; padding:6px; margin:6px 0; background:#10141a; }
   .castrow .r1, .castrow .r2 { display:flex; gap:6px; margin:3px 0; align-items:center; }
   .castrow select { flex:1; min-width:0; max-width:none; }
-  .castrow .rm { padding:2px 8px; }
+  .castrow .rm, .castrow .hd { padding:2px 8px; }
   .wl { margin:0; white-space:nowrap; font-size:12px; color:var(--mute); }
   #camList { display:flex; flex-direction:column; gap:4px; }
   .camitem { text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -56,6 +56,10 @@
   <div id="cast"></div>
   <div class="row" style="margin-top:6px"><button id="addRow" disabled>+ Add character / stage</button></div>
   <label>Audio <select id="selAudio"></select></label>
+  <h2 style="margin-top:12px">Online library <span class="sub" style="text-transform:none;letter-spacing:0">(optional)</span></h2>
+  <label>Manifest URL <input id="libUrl" type="text" placeholder="library.json" style="background:#10141a;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 6px;max-width:190px"></label>
+  <div class="row"><button id="libLoad">Load library</button><span id="libState" class="sub" style="align-self:center;margin:0"></span></div>
+  <div class="sub" style="margin:6px 0 0">Models, stages, motions and audio listed in the manifest can be added from the in-VR menu (Library tab) – no file picker needed in the headset.</div>
   <div class="sub" style="margin:6px 0 0">Role: <b>Player</b> = the character you become in Avatar mode. <b>NPC</b> = autonomous (dances if given a VMD, wanders if ticked, otherwise stands). <b>Stage / prop</b> = static, walkable, movable in the editor.</div>
 
   <h2>2 · Mode</h2>
@@ -71,7 +75,7 @@
   <label>Rigid-body physics <input id="physics" type="checkbox" checked></label>
   <label>Loop motion <input id="loop" type="checkbox" checked></label>
   <label>Hide own head (avatar / POV) <input id="hideHead" type="checkbox" checked></label>
-  <div class="row" style="margin-top:10px"><button id="load" class="primary" disabled>Load / reload cast</button></div>
+  <div class="row" style="margin-top:10px"><button id="load" class="primary" disabled>Reload all</button></div>
   <h2>Camera paths</h2>
   <div class="sub" style="margin:0 0 6px">Click a VMD to fly the camera along its camera track (plays the dance in sync). Any face button leaves it; head turns are limited to small looks.</div>
   <div id="camList"></div>
@@ -86,10 +90,13 @@
   <label>My eye height (cm, 0 = auto) <input id="eyeCm" type="number" min="0" max="220" step="1" value="0"></label>
   <label>POV smoothing (ms) <input id="smooth" type="number" min="0" max="500" step="10" value="90"></label>
   <label>POV follows body yaw <input id="yawFollow" type="checkbox"></label>
+  <label>Advanced limb handles (editor) <input id="limbPlus" type="checkbox"></label>
+  <label>Mirror limbs (needs advanced handles) <input id="limbMirror" type="checkbox"></label>
+  <label>Show stage in passthrough <input id="mrStage" type="checkbox"></label>
   <label>Render scale <select id="fbScale"><option value="0.8">0.8 (fast)</option><option value="1" selected>1.0</option><option value="1.25">1.25</option><option value="1.5">1.5 (PC link)</option></select></label>
 
   <h2>4 · Go</h2>
-  <div class="row"><button id="enterVR" class="primary" disabled>Enter VR</button><span id="xrState" class="sub" style="align-self:center;margin:0"></span></div>
+  <div class="row"><button id="enterVR" class="primary" disabled>Enter VR</button><button id="enterAR" disabled title="Mixed reality: your room behind the cast">Enter passthrough</button><span id="xrState" class="sub" style="align-self:center;margin:0"></span></div>
 
   <details><summary>Controls</summary>
     <table>
@@ -111,6 +118,8 @@
       <tr><td colspan="2" style="color:var(--accent)">Editor</td></tr>
       <tr><td>Grip</td><td>Grab character / stage / prop (both hands = resize)</td></tr>
       <tr><td>Trigger</td><td>Grab a blue point on an arm or leg and move it</td></tr>
+      <tr><td>A / L grip + A</td><td><b>Undo / redo</b> (also Edit tab in the menu; desktop Z / Y)</td></tr>
+      <tr><td>Advanced handles</td><td>Off by default – menu → <b>Edit</b> tab (or the panel): elbow/knee swivel (hand stays), hand twist, head / torso / hip handles, mirror</td></tr>
       <tr><td colspan="2" style="color:var(--mute)">Desktop preview: WASD, Q/E turn, drag to look, ↑/↓ fly, C crouch, Space jump, M mode, P play, R restart, F sprint, N next player, G camera path, U menu preview.</td></tr>
     </table>
   </details>

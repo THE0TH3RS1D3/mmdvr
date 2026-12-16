@@ -49,10 +49,24 @@ export class Input {
     });
   }
 
+  /** Controller vibration (no-op without a session / actuator). */
+  haptic(side, strength = 0.4, ms = 30) {
+    try {
+      const session = this.renderer.xr.isPresenting ? this.renderer.xr.getSession() : null;
+      if (!session) return;
+      for (const src of session.inputSources) {
+        if (src.handedness !== side || !src.gamepad) continue;
+        const act = (src.gamepad.hapticActuators && src.gamepad.hapticActuators[0]) || src.gamepad.vibrationActuator;
+        if (act && act.pulse) act.pulse(strength, ms);
+        else if (act && act.playEffect) act.playEffect('dual-rumble', { duration: ms, strongMagnitude: strength, weakMagnitude: strength });
+      }
+    } catch { /* haptics are optional */ }
+  }
+
   _keyEdge(code) {
     const map = {
       Space: 'jump', KeyM: 'mode', KeyP: 'play', KeyR: 'restart', KeyV: 'crouchToggle', KeyH: 'recalibrate',
-      KeyT: 'respawn', KeyF: 'sprint', KeyN: 'cyclePlayer', KeyG: 'camToggle', KeyU: 'menu',
+      KeyT: 'respawn', KeyF: 'sprint', KeyN: 'cyclePlayer', KeyG: 'camToggle', KeyU: 'menu', KeyZ: 'undo', KeyY: 'redo',
     };
     if (map[code]) { this.edges.add(map[code]); this.edges.add('anyFace'); }
   }

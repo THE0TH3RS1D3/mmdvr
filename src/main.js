@@ -8,6 +8,7 @@ import { FloorMap } from './floor.js';
 import { CamPath } from './campath.js';
 import { Editor } from './editor.js';
 import { VrMenu } from './vrmenu.js';
+import { Library } from './library.js';
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -23,6 +24,7 @@ const MODE_LABEL = {
 const S = {
   mode: 'walk', physics: true, loop: true, hideHead: true, turn: 'snap', speed: 1.6, flySpeed: 5,
   vignette: 0.5, scaleMode: 'real', scaleMul: 1, eyeCm: 0, smooth: 90, yawFollow: false, fbScale: 1,
+  limbPlus: false, limbMirror: false, mrStage: false, libUrl: '',
 };
 const UI_IDS = Object.keys(S);
 try { Object.assign(S, JSON.parse(localStorage.getItem('mmdvr.settings') || '{}')); } catch { /* ignore */ }
@@ -55,7 +57,7 @@ function log(msg, cls = '') {
 
 // ---------------------------------------------------------------- three.js setup
 const canvas = $('view');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true;
@@ -63,8 +65,10 @@ renderer.xr.setReferenceSpaceType('local-floor');
 renderer.xr.setFoveation(1);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xa9bfd4);
-scene.fog = new THREE.Fog(0xa9bfd4, 300, 1500);
+const BG = new THREE.Color(0xa9bfd4);
+const FOG = new THREE.Fog(0xa9bfd4, 300, 1500);
+scene.background = BG;
+scene.fog = FOG;
 scene.add(new THREE.AmbientLight(0xffffff, 1.1));
 const sun = new THREE.DirectionalLight(0xfff2e0, 1.6);
 sun.position.set(-40, 90, 60);
@@ -143,8 +147,9 @@ function toast(text) {
 
 // ---------------------------------------------------------------- world state
 const bag = new AssetBag();
-const world = { chars: [], props: [], player: null, floor: new FloorMap(), camPath: null, audio: null, loading: false };
+const world = { chars: [], props: [], player: null, floor: new FloorMap(), camPath: null, audio: null, audioKey: '', loading: false, reloadAll: false };
 let ammoReady = null;
+let passthrough = false; // mixed-reality session: real room visible behind the cast
 const player = { pos: new THREE.Vector3(), y: 0, yaw: 0, vy: 0, crouch: 0, crouchToggled: false, sprint: false, bodyYaw: 0, pitch: 0, grounded: true };
 const state = {
   playing: false, t: 0, standEye: 1.6, calib: null, eyeS: new THREE.Vector3(), eyeInit: false,
@@ -170,11 +175,11 @@ function optionList(items, none) {
   for (const it of items) o.push(`<option value="${it.key.replace(/"/g, '&quot;')}">${it.path.replace(/</g, '&lt;')}</option>`);
   return o.join('');
 }
-function addRow(init = {}) {
+function addRow(init = {}, quiet = false) {
   const row = document.createElement('div');
   row.className = 'castrow';
   row.innerHTML = `
-    <div class="r1"><select class="m"></select><button class="rm" title="Remove">×</button></div>
+    <div class="r1"><select class="m"></select><button class="hd" title="Visible – click to hide">👁</button><button class="rm" title="Remove">×</button></div>
     <div class="r2">
       <select class="role"><option value="npc">NPC</option><option value="player">Player</option><option value="prop">Stage / prop</option></select>
       <select class="mo" title="Dance (VMD) for this character"></select>
@@ -186,10 +191,18 @@ function addRow(init = {}) {
   row.querySelector('.role').value = init.role || 'npc';
   if (init.motion) row.querySelector('.mo').value = init.motion;
   row.querySelector('.wa').checked = !!init.wander;
-  row.querySelector('.rm').onclick = () => row.remove();
-  row.querySelector('.role').onchange = (e) => {
-    if (e.target.value === 'player') for (const r of castEl.children) if (r !== row && r.querySelector('.role').value === 'player') r.querySelector('.role').value = 'npc';
+  row.querySelector('.rm').onclick = () => { row.remove(); scheduleSync(); };
+  row.querySelector('.hd').onclick = () => {
+    const e = allEntries().find((x) => x.row === row);
+    const hide = row.dataset.hidden !== '1';
+    if (e) applyHidden(e, hide);
+    else { row.dataset.hidden = hide ? '1' : ''; row.querySelector('.hd').textContent = hide ? '🚫' : '👁'; }
   };
+  row.querySelector('.role').addEventListener('change', (e) => {
+    if (e.target.value === 'player') for (const r of castEl.children) if (r !== row && r.querySelector('.role').value === 'player') r.querySelector('.role').value = 'npc';
+  });
+  for (const sel of ['.m', '.role', '.mo', '.po', '.wa']) row.querySelector(sel).addEventListener('change', scheduleSync);
+  if (!quiet) scheduleSync();
   return row;
 }
 function fillRow(row) {
@@ -209,8 +222,9 @@ function refreshLists() {
   const models = bag.list('model'), motions = bag.list('motion'), audios = bag.list('audio');
   for (const r of castEl.children) fillRow(r);
   const sa = $('selAudio');
+  const prevAudio = sa.value;
   sa.innerHTML = optionList(audios, 'No audio');
-  if (audios.length) sa.value = audios[0].key;
+  sa.value = [...sa.options].some((o) => o.value === prevAudio) && prevAudio ? prevAudio : (audios.length ? audios[0].key : '');
   // camera path list: every VMD can be tried as a camera
   const cl = $('camList');
   cl.innerHTML = '';
@@ -241,100 +255,177 @@ function sanitize(mesh) {
 }
 const promisify = (fn) => new Promise((res, rej) => fn(res, undefined, rej));
 
-function disposeWorld() {
-  if (world.audio) { world.audio.pause(); world.audio = null; }
-  const kill = (o) => {
-    if (!o) return;
-    scene.remove(o);
-    o.geometry?.dispose();
-    for (const m of [].concat(o.material || [])) { m.map?.dispose(); m.dispose(); }
-  };
-  for (const c of world.chars) kill(c.mesh);
-  for (const p of world.props) kill(p.mesh);
-  world.chars = []; world.props = []; world.player = null; world.camPath = null;
-  world.floor.clear();
+function killMesh(o) {
+  if (!o) return;
+  scene.remove(o);
+  o.geometry?.dispose();
+  for (const m of [].concat(o.material || [])) { m.map?.dispose(); m.dispose(); }
 }
 
-async function loadScene() {
-  if (world.loading) return;
+function disposeWorld() {
+  if (world.audio) { world.audio.pause(); world.audio = null; }
+  world.audioKey = '';
+  for (const c of world.chars) { try { c.helper.remove(c.mesh); } catch { /* ignore */ } killMesh(c.mesh); }
+  for (const p of world.props) killMesh(p.mesh);
+  world.chars = []; world.props = []; world.player = null; world.camPath = null;
+  world.floor.clear();
+  editor.clearHistory();
+}
+
+function removeEntry(e) {
+  if (e.isChar) {
+    try { e.helper.remove(e.mesh); } catch { /* ignore */ }
+    world.chars = world.chars.filter((c) => c !== e);
+    if (world.player === e) world.player = null;
+  } else {
+    world.props = world.props.filter((p) => p !== e);
+  }
+  killMesh(e.mesh);
+}
+
+/** Loads one cast row into the scene and returns the new entry (character or stage/prop). */
+async function loadEntry(spec, physicsAllowed) {
+  const entry = bag.list('model').find((e) => e.key === spec.model);
+  if (!entry) return null;
+  log('Loading ' + entry.name + '…');
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((u) => bag.resolve(u));
+  const loader = new MMDLoader(manager);
+  loader.setResourcePath('res://' + dirName(entry.path));
+  const mesh = await promisify((ok, p, err) => loader.load(bag.urlFor(entry.key), ok, p, err));
+  mesh.name = entry.name;
+  sanitize(mesh);
+  const sig = [spec.model, spec.role === 'prop' ? 'prop' : 'char', spec.pose || ''].join('|');
+  if (spec.role === 'prop') {
+    scene.add(mesh);
+    const p = { name: entry.name, mesh, row: spec.row, sig, isChar: false, hidden: false };
+    world.props.push(p);
+    return p;
+  }
+  const avatar = new Avatar(mesh);
+  let clip = null;
+  if (spec.motion) clip = await promisify((ok, p, err) => loader.loadAnimation(bag.urlFor(spec.motion), mesh, ok, p, err));
+  // place new characters to the right of the existing ones
+  const x = world.chars.length ? Math.max(...world.chars.map((c) => c.pos.x)) + 14 : 0;
+  mesh.position.set(x, 0, 0);
+  mesh.rotation.y = 0; // faces +Z
+  const helper = new MMDAnimationHelper({ afterglow: 0 });
+  try {
+    helper.add(mesh, { animation: clip || undefined, physics: physicsAllowed, warmup: 60 });
+  } catch (e) {
+    log('Physics setup failed for ' + entry.name + ' (' + e.message + '), continuing without', 'warn');
+    helper.add(mesh, { animation: clip || undefined, physics: false });
+  }
+  if (spec.pose && !clip) {
+    const vpd = await promisify((ok, p, err) => loader.loadVPD(bag.urlFor(spec.pose), false, ok, p, err));
+    helper.pose(mesh, vpd);
+  }
+  scene.add(mesh);
+  const c = {
+    name: entry.name, mesh, avatar, helper, clip, motionKey: spec.motion || '', wander: spec.wander, row: spec.row, scaled: false,
+    sig, isChar: true, hidden: false,
+    pos: new THREE.Vector3(x, 0, 0), yaw: Math.PI, speed: 0, ai: { target: null, wait: 1 + Math.random() * 2, home: new THREE.Vector3(x, 0, 0) },
+  };
+  world.chars.push(c);
+  return c;
+}
+
+const rowSig = (s) => [s.model, s.role === 'prop' ? 'prop' : 'char', s.pose || ''].join('|');
+const allEntries = () => [...world.chars, ...world.props];
+
+const effHidden = (e) => e.hidden || (passthrough && !e.isChar && !S.mrStage);
+const visibleProps = () => world.props.filter((p) => !effHidden(p));
+function updateGround() { ground.visible = grid.visible = !passthrough && !visibleProps().length; }
+function refreshStageVis() {
+  for (const p of world.props) p.mesh.visible = !effHidden(p);
+  world.floor.setMeshes(visibleProps().map((p) => p.mesh));
+  updateGround();
+}
+function applyHidden(e, hidden) {
+  e.hidden = hidden;
+  e.mesh.visible = !effHidden(e);
+  if (e.row) {
+    e.row.dataset.hidden = hidden ? '1' : '';
+    const b = e.row.querySelector('.hd');
+    if (b) { b.textContent = hidden ? '🚫' : '👁'; b.title = hidden ? 'Hidden – click to show' : 'Visible – click to hide'; }
+  }
+  if (!e.isChar) refreshStageVis();
+}
+function toggleHidden(e) { applyHidden(e, !e.hidden); toast((e.hidden ? 'Hidden: ' : 'Shown: ') + e.name); }
+
+let syncRun = null, syncAgain = false;
+/** Makes the scene match the cast rows (add / remove / swap / motion / role / hide). Safe to call at any time. */
+function syncCast() {
+  syncAgain = true;
+  if (!syncRun) {
+    syncRun = (async () => { try { while (syncAgain) { syncAgain = false; await syncOnce(); } } finally { syncRun = null; } })();
+  }
+  return syncRun;
+}
+let syncTimer = 0;
+function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(syncCast, 150); }
+
+async function syncOnce() {
   world.loading = true;
   $('load').disabled = true;
-  readUI();
   try {
-    let cast = readCast();
-    if (!cast.length) {
-      const m = bag.list('model')[0];
-      if (!m) throw new Error('No model');
-      const row = addRow({ model: m.key, role: 'player', motion: bag.list('motion')[0]?.key });
-      cast = readCast();
-      void row;
+    if (world.reloadAll) { world.reloadAll = false; disposeWorld(); bag.missing.clear(); }
+    const specs = readCast();
+    const hadChars = world.chars.length;
+    const rows = new Set(specs.map((s) => s.row));
+    // remove entries whose row is gone or whose model / kind / pose changed
+    for (const e of allEntries()) {
+      const spec = specs.find((s) => s.row === e.row);
+      if (!spec || rowSig(spec) !== e.sig) removeEntry(e);
     }
-    disposeWorld();
-    bag.missing.clear();
+    void rows;
     const physicsAllowed = S.physics ? await loadAmmo() : false;
     world.physicsOn = physicsAllowed;
-    const nChars = cast.filter((c) => c.role !== 'prop').length;
-    let ci = 0;
-    for (const spec of cast) {
-      const entry = bag.list('model').find((e) => e.key === spec.model);
-      if (!entry) continue;
-      log('Loading ' + entry.name + '…');
-      const manager = new THREE.LoadingManager();
-      manager.setURLModifier((u) => bag.resolve(u));
-      const loader = new MMDLoader(manager);
-      loader.setResourcePath('res://' + dirName(entry.path));
-      const mesh = await promisify((ok, p, err) => loader.load(bag.urlFor(entry.key), ok, p, err));
-      mesh.name = entry.name;
-      sanitize(mesh);
-      if (spec.role === 'prop') {
-        scene.add(mesh);
-        world.props.push({ name: entry.name, mesh });
-        continue;
-      }
-      const avatar = new Avatar(mesh);
-      let clip = null;
-      if (spec.motion) {
-        clip = await promisify((ok, p, err) => loader.loadAnimation(bag.urlFor(spec.motion), mesh, ok, p, err));
-      }
-      const x = (ci - (nChars - 1) / 2) * 14;
-      mesh.position.set(x, 0, 0);
-      mesh.rotation.y = 0; // faces +Z
-      const helper = new MMDAnimationHelper({ afterglow: 0 });
+    for (const spec of specs) {
+      if (allEntries().some((e) => e.row === spec.row)) continue;
       try {
-        helper.add(mesh, { animation: clip || undefined, physics: physicsAllowed, warmup: 60 });
-      } catch (e) {
-        log('Physics setup failed for ' + entry.name + ' (' + e.message + '), continuing without', 'warn');
-        helper.add(mesh, { animation: clip || undefined, physics: false });
+        await loadEntry(spec, physicsAllowed);
+      } catch (err) {
+        console.error(err);
+        log('Load failed for ' + spec.model.split('/').pop() + ': ' + (err && err.message ? err.message : err), 'warn');
       }
-      if (spec.pose && !clip) {
-        const vpd = await promisify((ok, p, err) => loader.loadVPD(bag.urlFor(spec.pose), false, ok, p, err));
-        helper.pose(mesh, vpd);
-      }
-      scene.add(mesh);
-      const c = {
-        name: entry.name, mesh, avatar, helper, clip, motionKey: spec.motion || '', wander: spec.wander, row: spec.row, scaled: false,
-        pos: new THREE.Vector3(x, 0, 0), yaw: Math.PI, speed: 0, ai: { target: null, wait: 1 + Math.random() * 2, home: new THREE.Vector3(x, 0, 0) },
-      };
-      world.chars.push(c);
-      if (spec.role === 'player' && !world.player) world.player = c;
-      ci++;
     }
+    // update existing entries from their rows
+    for (const spec of specs) {
+      const e = allEntries().find((x) => x.row === spec.row);
+      if (!e) continue;
+      applyHidden(e, spec.row.dataset.hidden === '1');
+      if (e.isChar) {
+        e.wander = spec.wander;
+        if ((spec.motion || '') !== e.motionKey) await assignMotion(e, spec.motion || '');
+      }
+    }
+    // who is the player
+    const wantPlayer = specs.find((s) => s.role === 'player' && world.chars.some((c) => c.row === s.row));
+    const prevPlayer = world.player;
+    if (wantPlayer) world.player = world.chars.find((c) => c.row === wantPlayer.row);
     if (!world.player && world.chars.length) world.player = world.chars[0];
 
     const audioKey = $('selAudio').value;
-    if (audioKey) { world.audio = new Audio(bag.urlFor(audioKey)); world.audio.preload = 'auto'; }
+    if (audioKey !== (world.audioKey || '')) {
+      if (world.audio) { world.audio.pause(); world.audio = null; }
+      world.audioKey = audioKey;
+      if (audioKey) { world.audio = new Audio(bag.urlFor(audioKey)); world.audio.preload = 'auto'; }
+    }
 
-    world.floor.setMeshes(world.props.map((p) => p.mesh));
-    ground.visible = grid.visible = !world.props.length;
-    for (const c of world.chars) { c.pos.y = floorY(c.pos.x, c.pos.z, 200) ?? 0; c.ai.home.copy(c.pos); }
+    refreshStageVis();
+    for (const c of world.chars) if (!c.placed) { c.pos.y = floorY(c.pos.x, c.pos.z, 200) ?? 0; c.ai.home.copy(c.pos); }
+    for (const c of world.chars) c.placed = true;
 
-    state.playing = world.chars.some((c) => c.clip);
-    state.t = 0;
-    setupModeVisuals();
-    respawn();
+    if (!hadChars || world.player !== prevPlayer) {
+      if (!hadChars) { state.playing = world.chars.some((c) => c.clip); state.t = 0; }
+      setupModeVisuals();
+      respawn();
+    } else setupModeVisuals();
     $('enterVR').disabled = !xrSupported;
+    $('enterAR').disabled = !arSupported;
     log(`Ready: ${world.chars.length} character(s), ${world.props.length} stage/prop(s)` + (bag.missing.size ? `; ${bag.missing.size} texture(s) not found` : ''), 'ok');
-    toast(MODE_LABEL[S.mode]);
+    if (!hadChars) toast(MODE_LABEL[S.mode]);
   } catch (e) {
     console.error(e);
     log('Load failed: ' + (e && e.message ? e.message : e), 'warn');
@@ -342,6 +433,18 @@ async function loadScene() {
     world.loading = false;
     $('load').disabled = bag.list('model').length === 0;
   }
+}
+
+/** Full reload of every row (the "Load / reload cast" button). */
+async function loadScene() {
+  readUI();
+  if (!readCast().length) {
+    const m = bag.list('model')[0];
+    if (!m) { log('No model', 'warn'); return; }
+    addRow({ model: m.key, role: 'player', motion: bag.list('motion')[0]?.key }, true);
+  }
+  world.reloadAll = true;
+  return syncCast();
 }
 
 function floorY(x, z, maxY) {
@@ -380,6 +483,7 @@ function worldScale() {
   const mul = S.scaleMul || 1;
   const pc = povChar();
   if (!pc) return REAL_K * mul;
+  if (passthrough && S.mode !== 'avatar' && S.mode !== 'dance') return REAL_K * mul; // the room is real, so the cast is too
   const fit = S.mode === 'avatar' || S.mode === 'dance' || (S.scaleMode === 'fit' && S.mode !== 'camera');
   if (fit) return (pc.avatar.eyeHeight * pc.mesh.scale.x / state.standEye) * mul;
   return REAL_K * mul;
@@ -412,7 +516,7 @@ function respawn() {
   } else {
     const cx = world.chars.length ? world.chars.reduce((a, c) => a + c.pos.x, 0) / world.chars.length : 0;
     const cz = world.chars.length ? world.chars[0].pos.z : 0;
-    player.pos.set(cx, 0, cz + 2.4 * k); player.yaw = 0;
+    player.pos.set(cx, 0, cz + (passthrough ? 1.6 : 2.4) * k); player.yaw = 0;
     player.y = floorY(player.pos.x, player.pos.z, 200) ?? 0;
   }
   state.eyeInit = false;
@@ -491,11 +595,14 @@ function afterPose(c) {
 const editor = new Editor({
   scene,
   k: () => dolly.scale.x,
-  chars: () => world.chars,
-  props: () => world.props,
+  chars: () => world.chars.filter((c) => !c.hidden),
+  props: () => world.props.filter((p) => !p.hidden),
   handPose,
   afterPose,
   toast,
+  opts: () => ({ plus: S.limbPlus, mirror: S.limbMirror }),
+  haptic: (side, a, ms) => input.haptic(side, a, ms),
+  changed: () => { if (menu.isOpen) menu.refresh(); },
   disablePhysics: (c) => { c.helper.enable('physics', false); toast('Resized – physics off for ' + c.name); },
   released: (o) => {
     if (o.kind === 'prop') world.floor.rebuild();
@@ -580,6 +687,15 @@ function cyclePlayer() {
   toast('You: ' + world.player.name);
 }
 
+function doUndo() {
+  if (editor.busy) { toast('Let go first'); return; }
+  if (editor.undo()) { toast('Undo'); input.haptic('left', 0.3, 30); } else toast('Nothing to undo');
+}
+function doRedo() {
+  if (editor.busy) { toast('Let go first'); return; }
+  if (editor.redo()) { toast('Redo'); input.haptic('right', 0.3, 30); } else toast('Nothing to redo');
+}
+
 function handleEdges(edges) {
   if (edges.has('menu')) { menu.toggle(camera, dolly.scale.x); return; }
   if (menu.isOpen) return; // the menu owns the buttons while it is open
@@ -588,7 +704,11 @@ function handleEdges(edges) {
     if (edges.has('play')) { state.playing = !state.playing; }
     return;
   }
-  if (S.mode === 'edit' && edges.has('respawn')) { edges.delete('respawn'); edges.add('mode'); }
+  if (S.mode === 'edit') {
+    if (edges.has('undo') || edges.has('jump')) { edges.delete('jump'); doUndo(); }
+    if (edges.has('redo') || edges.has('camToggle')) { edges.delete('camToggle'); doRedo(); }
+    if (edges.has('respawn')) { edges.delete('respawn'); edges.add('mode'); }
+  }
   if (edges.has('mode')) cycleMode();
   if (edges.has('camToggle')) enterCamera();
   if (edges.has('cyclePlayer')) cyclePlayer();
@@ -729,6 +849,8 @@ async function assignMotion(c, key) {
     c.helper = helper;
     c.clip = clip;
     c.motionKey = key;
+    const moSel = c.row && c.row.querySelector('.mo');
+    if (moSel && moSel.value !== key) moSel.value = key;
     if (clip) {
       mixerOf(c)?.setTime(state.t % Math.max(clip.duration, 1e-3));
       state.playing = true;
@@ -737,7 +859,7 @@ async function assignMotion(c, key) {
   } catch (e) { log('Dance failed: ' + e.message, 'warn'); }
 }
 
-const menuPage = { cast: 0, cam: 0 };
+const menuPage = { cast: 0, cam: 0, lib: 0 };
 function stepper(label, value, onMinus, onPlus) {
   return [
     { label, disabled: true, flex: 2.2 }, { label: '−', onClick: onMinus, flex: 0.8 },
@@ -755,6 +877,91 @@ function navRow(key, total, per) {
 }
 const short = (n, m = 22) => (n.length > m ? n.slice(0, m - 1) + '…' : n);
 
+// ---- online library + loaded files -> cast (usable from inside VR)
+const lib = new Library();
+const libUi = { src: 'loaded', as: 'npc', busy: '' };
+async function loadLibrary(explicit) {
+  const url = S.libUrl || new URLSearchParams(location.search).get('lib') || '';
+  const st = $('libState');
+  if (st) st.textContent = 'Loading…';
+  try {
+    const n = await lib.load(url);
+    if (st) st.textContent = `${n} item(s)${lib.name ? ' – ' + lib.name : ''}`;
+    if (explicit) log(`Library: ${n} item(s)`, 'ok');
+  } catch (e) {
+    if (st) st.textContent = url ? 'Failed: ' + e.message : 'No library.json next to the app (optional)';
+    if (explicit || url) log('Library failed: ' + e.message, 'warn');
+  }
+  if (menu.isOpen) menu.refresh();
+}
+async function addModelToCast(key, role) {
+  const hadPlayer = world.chars.length > 0;
+  addRow({ model: key, role: role === 'npc' && !hadPlayer ? 'player' : role }, true);
+  await syncCast();
+  if (menu.isOpen) menu.refresh();
+}
+async function libGet(item) {
+  if (libUi.busy) return;
+  libUi.busy = item.name;
+  toast('Downloading ' + short(item.name, 24) + '…');
+  if (menu.isOpen) menu.refresh();
+  try {
+    const keys = await lib.fetchItem(item, bag, log);
+    refreshLists();
+    const ext = (k) => k.split('.').pop();
+    const models = keys.filter((k) => ['pmx', 'pmd'].includes(ext(k)));
+    if (item.type === 'model' || item.type === 'stage') {
+      if (!models.length) throw new Error('no PMX/PMD found in ' + item.name);
+      await addModelToCast(models[0], item.type === 'stage' ? 'prop' : libUi.as);
+      toast('Added ' + short(item.name, 24));
+    } else if (item.type === 'audio') {
+      const a = keys.find((k) => ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus', 'webm'].includes(ext(k)));
+      if (a) { $('selAudio').value = a; await syncCast(); toast('Audio: ' + short(item.name, 24)); }
+    } else toast(item.name + ' ready – assign under Cast → Dance');
+  } catch (e) {
+    log('Library download failed: ' + e.message, 'warn');
+    toast('Download failed');
+  } finally {
+    libUi.busy = '';
+    if (menu.isOpen) menu.refresh();
+  }
+}
+function libraryRows() {
+  const per = 4;
+  const rows = [[
+    { label: 'Loaded files', active: libUi.src === 'loaded', onClick: () => { libUi.src = 'loaded'; menuPage.lib = 0; } },
+    { label: 'Online', active: libUi.src === 'online', onClick: () => { libUi.src = 'online'; menuPage.lib = 0; if (lib.state === 'idle' || lib.state === 'error') loadLibrary(true); } },
+    { label: libUi.as === 'npc' ? 'Add as: character' : 'Add as: stage', onClick: () => { libUi.as = libUi.as === 'npc' ? 'prop' : 'npc'; }, flex: 1.5 },
+  ]];
+  let items;
+  if (libUi.src === 'loaded') {
+    items = bag.list('model').map((m) => {
+      const used = readCast().some((c) => c.model === m.key);
+      return { label: short(m.path.split('/').slice(-2).join('/'), 30) + (used ? '  ✓' : ''), onClick: () => addModelToCast(m.key, libUi.as) };
+    });
+    if (!items.length) items = [{ label: 'No models loaded – drop files on the flat panel or use Online', disabled: true }];
+  } else if (lib.state === 'loading') items = [{ label: 'Loading library…', disabled: true }];
+  else if (lib.state === 'error') items = [{ label: 'No library (' + short(lib.error, 24) + ')', disabled: true }, { label: 'Retry', onClick: () => loadLibrary(true), flex: 0.5 }];
+  else {
+    const icon = { model: '👤', stage: '🏟', motion: '💃', audio: '🎵', pose: '🧍' };
+    items = lib.items.map((it) => ({
+      label: (icon[it.type] || '') + ' ' + short(it.name, 28) + (it.done && it.done.length ? '  ✓' : libUi.busy === it.name ? '  …' : ''),
+      disabled: !!libUi.busy, onClick: () => libGet(it),
+    }));
+    if (!items.length) items = [{ label: 'Library is empty', disabled: true }];
+  }
+  const page = items.slice((menuPage.lib || 0) * per, (menuPage.lib || 0) * per + per);
+  for (const it of page) rows.push(Array.isArray(it) ? it : [it]);
+  // items that are two-cell rows (error + retry) are already single objects; render them in one row
+  if (lib.state === 'error' && libUi.src === 'online') { rows.length = 1; rows.push(items); }
+  while (rows.length < 1 + per) rows.push([{ label: '', disabled: true }]);
+  menuPage.lib = menuPage.lib || 0;
+  const nav = navRow('lib', items.length, per);
+  if (libUi.src === 'online') nav.push({ label: '↻', onClick: () => loadLibrary(true), flex: 0.5 });
+  rows.push(nav);
+  return rows;
+}
+
 function menuContent() {
   const motions = bag.list('motion');
   const modeBtn = (m, label) => ({ label, active: S.mode === m, onClick: () => { if (m === 'camera') enterCamera(); else { if (S.mode === 'camera') exitCamera(); setMode(m); } } });
@@ -766,10 +973,15 @@ function menuContent() {
       [modeBtn('avatar', 'Avatar'), modeBtn('dance', 'Character eye POV')],
       [modeBtn('edit', 'Editor'), { label: world.camPath ? 'Camera path: ' + short(world.camPath.name, 14) : 'Camera path (pick in Camera tab)', active: S.mode === 'camera', disabled: !world.camPath, onClick: () => enterCamera() }],
       [{ label: 'Back to start', onClick: () => { respawn(); toast('Back to start'); } }, { label: 'Recalibrate height', onClick: () => { startCalibration(); toast('Stand straight…'); menu.close(); } }],
+      [{ label: passthrough ? 'Passthrough: on' : 'Passthrough: off (start via “Enter passthrough”)', active: passthrough, disabled: true, flex: 2.2 },
+        { label: S.mrStage ? 'Stage in passthrough: shown' : 'Stage in passthrough: hidden', onClick: () => { setS('mrStage', !S.mrStage); refreshStageVis(); }, flex: 1.6 }],
     ],
   });
   const per = 4;
-  const castRows = world.chars.slice(menuPage.cast * per, menuPage.cast * per + per).map((c) => {
+  const everyone = allEntries();
+  const castRows = everyone.slice(menuPage.cast * per, menuPage.cast * per + per).map((c) => {
+    const hideBtn = { label: c.hidden ? 'Show' : 'Hide', active: c.hidden, onClick: () => toggleHidden(c), flex: 0.9 };
+    if (!c.isChar) return [{ label: short(c.name, 22) + ' (stage)', disabled: true, flex: 3.4 }, { label: '', disabled: true, flex: 1.7 }, { label: '', disabled: true, flex: 1 }, hideBtn];
     const idx = motions.findIndex((m) => m.key === c.motionKey);
     const nextKey = idx + 1 < motions.length ? motions[idx + 1].key : '';
     const cur = c.motionKey ? short(c.motionKey.split('/').pop(), 13) : 'none';
@@ -777,12 +989,14 @@ function menuContent() {
       { label: short(c.name, 15), disabled: true, flex: 1.6, active: c === world.player },
       { label: c === world.player ? 'You' : 'Be this', active: c === world.player, onClick: () => setPlayer(c), flex: 0.9 },
       { label: 'Dance: ' + cur, onClick: () => assignMotion(c, c.motionKey ? nextKey : (motions[0] ? motions[0].key : '')), flex: 1.7, disabled: !motions.length },
-      { label: c.wander ? 'Wander ✓' : 'Wander', active: c.wander, onClick: () => { c.wander = !c.wander; c.ai.target = null; c.ai.home.copy(c.pos); }, flex: 1 },
+      { label: c.wander ? 'Wander ✓' : 'Wander', active: c.wander, onClick: () => { c.wander = !c.wander; c.ai.target = null; c.ai.home.copy(c.pos); const wa = c.row && c.row.querySelector('.wa'); if (wa) wa.checked = c.wander; }, flex: 1 },
+      hideBtn,
     ];
   });
   if (!castRows.length) castRows.push([{ label: 'No characters loaded', disabled: true }]);
-  castRows.push(navRow('cast', world.chars.length, per));
+  castRows.push(navRow('cast', everyone.length, per));
   tabs.push({ name: 'Cast', rows: castRows });
+  tabs.push({ name: 'Library', rows: libraryRows() });
   const camPer = 5;
   const camRows = motions.slice(menuPage.cam * camPer, menuPage.cam * camPer + camPer).map((m) => [
     { label: '🎥 ' + short(m.path, 34), active: S.mode === 'camera' && world.camPath && world.camPath.name === m.name, onClick: () => { menu.close(); startCamPath(m); } },
@@ -796,6 +1010,18 @@ function menuContent() {
       [{ label: state.playing ? 'Pause' : 'Play', onClick: () => { if (maxDuration() > 0) state.playing = !state.playing; }, disabled: maxDuration() <= 0 }, { label: 'Restart', onClick: () => restartMotion(), disabled: maxDuration() <= 0 }],
       [{ label: S.loop ? 'Loop: on' : 'Loop: off', active: S.loop, onClick: () => setS('loop', !S.loop) }, { label: S.hideHead ? 'Hide own head: on' : 'Hide own head: off', active: S.hideHead, onClick: () => { setS('hideHead', !S.hideHead); setupModeVisuals(); } }],
       [{ label: player.sprint ? 'Sprint: on' : 'Sprint: off', active: player.sprint, onClick: () => { player.sprint = !player.sprint; } }, { label: player.crouchToggled ? 'Crouch: on' : 'Crouch: off', active: player.crouchToggled, onClick: () => { player.crouchToggled = !player.crouchToggled; } }],
+    ],
+  });
+  tabs.push({
+    name: 'Edit',
+    rows: [
+      [{ label: S.limbPlus ? 'Advanced limb handles: ON' : 'Advanced limb handles: off', active: S.limbPlus, flex: 2, onClick: () => { setS('limbPlus', !S.limbPlus); toast(S.limbPlus ? 'Advanced limb handles on' : 'Advanced limb handles off'); } },
+        { label: S.limbMirror ? 'Mirror: on' : 'Mirror: off', active: S.limbMirror && S.limbPlus, disabled: !S.limbPlus, onClick: () => setS('limbMirror', !S.limbMirror) }],
+      [{ label: 'Undo' + (editor.undoStack.length ? ' (' + editor.undoStack.length + ')' : ''), disabled: !editor.canUndo, onClick: () => doUndo() },
+        { label: 'Redo' + (editor.redoStack.length ? ' (' + editor.redoStack.length + ')' : ''), disabled: !editor.canRedo, onClick: () => doRedo() }],
+      [{ label: S.mode === 'edit' ? 'Editor mode: on' : 'Switch to Editor mode', active: S.mode === 'edit', onClick: () => { if (S.mode === 'edit') setMode('walk'); else { if (S.mode === 'camera') exitCamera(); setMode('edit'); } } }],
+      [{ label: 'Controller: A = undo · L grip + A = redo', disabled: true }],
+      [{ label: 'Advanced: elbow/knee swivel, hand twist, head, torso, hips', disabled: true }],
     ],
   });
   const f1 = (v) => (Math.round(v * 100) / 100).toString();
@@ -990,9 +1216,9 @@ async function takeFiles(src) {
     refreshLists();
     const models = bag.list('model');
     if (models.length && !castEl.children.length) {
-      addRow({ model: models[0].key, role: 'player', motion: bag.list('motion')[0]?.key });
-      loadScene();
-    }
+      addRow({ model: models[0].key, role: 'player', motion: bag.list('motion')[0]?.key }, true);
+      syncCast();
+    } else if (castEl.children.length) syncCast();
   } catch (e) { log('Import failed: ' + e.message, 'warn'); }
 }
 ['dragenter', 'dragover'].forEach((t) => window.addEventListener(t, (e) => { e.preventDefault(); dropEl.classList.add('over'); }));
@@ -1003,6 +1229,7 @@ $('pickFolder').onclick = () => $('fFolder').click();
 $('fFiles').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; takeFiles(f); };
 $('fFolder').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; takeFiles(f); };
 $('load').onclick = loadScene;
+$('selAudio').addEventListener('change', scheduleSync);
 $('addRow').onclick = () => {
   const models = bag.list('model');
   const used = new Set(readCast().map((c) => c.model));
@@ -1018,38 +1245,60 @@ for (const id of UI_IDS) {
   el.addEventListener('change', h);
 }
 
-let xrSupported = false;
+let xrSupported = false, arSupported = false;
+function setPassthrough(on) {
+  if (passthrough === on) return;
+  passthrough = on;
+  scene.background = on ? null : BG;
+  scene.fog = on ? null : FOG;
+  renderer.setClearAlpha(on ? 0 : 1);
+  refreshStageVis();
+  state.eyeInit = false;
+  if (world.chars.length) respawn(); // real-size cast in front of you
+  setupModeVisuals();
+}
 async function checkXR() {
   const st = $('xrState');
   if (!navigator.xr) { st.textContent = window.isSecureContext ? 'No WebXR in this browser' : 'Needs HTTPS or localhost for VR'; return; }
   try {
     xrSupported = await navigator.xr.isSessionSupported('immersive-vr');
-    st.textContent = xrSupported ? 'VR ready' : 'No VR headset detected';
+    try { arSupported = await navigator.xr.isSessionSupported('immersive-ar'); } catch { arSupported = false; }
+    st.textContent = xrSupported ? (arSupported ? 'VR + passthrough ready' : 'VR ready') : 'No VR headset detected';
     $('enterVR').disabled = !(xrSupported && world.chars.length);
+    $('enterAR').disabled = !(arSupported && world.chars.length);
   } catch (e) { st.textContent = 'VR check failed'; }
 }
-$('enterVR').onclick = async () => {
+async function startXR(kind) {
   try {
     readUI();
     if (world.audio) { world.audio.play().then(() => world.audio.pause()).catch(() => {}); }
     renderer.xr.setFramebufferScaleFactor(S.fbScale || 1);
-    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+    const session = await navigator.xr.requestSession(kind, { optionalFeatures: ['local-floor', 'bounded-floor'] });
     await renderer.xr.setSession(session);
-  } catch (e) { log('Could not start VR: ' + e.message, 'warn'); }
-};
+  } catch (e) { log('Could not start ' + (kind === 'immersive-ar' ? 'passthrough' : 'VR') + ': ' + e.message, 'warn'); }
+}
+$('enterVR').onclick = () => startXR('immersive-vr');
+$('enterAR').onclick = () => startXR('immersive-ar');
 renderer.xr.addEventListener('sessionstart', () => {
   $('panel').classList.add('hidden'); $('toggle').style.display = 'none';
   camera.rotation.set(0, 0, 0);
+  const sess = renderer.xr.getSession();
+  setPassthrough(!!(sess && sess.environmentBlendMode && sess.environmentBlendMode !== 'opaque'));
   startCalibration();
   setupModeVisuals();
   setTimeout(() => toast(MODE_LABEL[S.mode] + ' — B: next mode'), 800);
 });
 renderer.xr.addEventListener('sessionend', () => {
+  setPassthrough(false);
   $('panel').classList.remove('hidden'); $('toggle').style.display = '';
   dolly.rotation.set(0, 0, 0);
 });
+$('libLoad').onclick = () => { readUI(); loadLibrary(true); };
+$('libUrl').addEventListener('change', () => loadLibrary(true));
+{ const q = new URLSearchParams(location.search).get('lib'); if (q && !S.libUrl) { S.libUrl = q; writeUI(); } }
+loadLibrary(false);
 checkXR();
 loadAmmo();
 log('Drop a model (PMX/PMD, with textures) and optionally VMD dances. A single .zip works best.');
 
-window.__vr = { menu, handRay, assignMotion, S, player, state, world, dolly, camera, scene, renderer, setMode, takeFiles, bag, loadScene, frame, input, editor, handPose, addRow, readCast, startCamPath, cyclePlayer, THREE };
+window.__vr = { lib, libUi, libraryRows, loadLibrary, libGet, setPassthrough, refreshStageVis, doUndo, doRedo, syncCast, allEntries, toggleHidden, menu, handRay, assignMotion, S, player, state, world, dolly, camera, scene, renderer, setMode, takeFiles, bag, loadScene, frame, input, editor, handPose, addRow, readCast, startCamPath, cyclePlayer, THREE };
